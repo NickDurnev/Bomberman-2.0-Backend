@@ -1,28 +1,51 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-
-import { POINTS_PER_WIN } from "@/constants";
-import type { EndReason } from "@/types";
-import type { TestPlayer } from "../helpers/players";
 import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+
+import { INITIAL_DELAY, POINTS_PER_WIN } from "@/constants";
+import { KEY_BOMB, KEY_RIGHT } from "@/sim/step";
+import type { EndReason } from "@/types";
+import type { LaunchGame, TestPlayer } from "../helpers/players";
+import {
+  connectPlayer,
+  createUser,
   emitAck,
   expectNoEvent,
+  runningGame,
+  sendInput,
   startTwoPlayerGame,
+  uniqueName,
   waitFor,
 } from "../helpers/players";
 import { startTestServer, TestServer } from "../helpers/server";
 
-type ShowTombstone = { player_id: string; col: number; row: number };
-type PlayerWin = { winner: { id: string } };
+type ShowTombstone = {
+  player_id: string;
+  tombId: string;
+  col: number;
+  row: number;
+  t: number;
+};
+type PlayerWin = { winner: { id: string }; t: number };
 type EndGame = {
   game_id: string;
   new_game_id: string;
   reason: EndReason;
   prevGameInfo: { texturePack: string };
+  t: number | null;
 };
 type PendingGame = { id: string; texturePack: string };
 
+// The fuse, with room for a slow machine.
+const FUSE_TIMEOUT_MS = INITIAL_DELAY + 1500;
 // The server sends "end game" 5 s after a win.
-const END_GAME_TIMEOUT_MS = 8000;
+const END_GAME_TIMEOUT_MS = INITIAL_DELAY + 8000;
 const TEST_TIMEOUT_MS = 20000;
 
 describe("match end", () => {
@@ -32,57 +55,166 @@ describe("match end", () => {
     server = await startTestServer();
   });
 
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   afterAll(async () => {
     await server?.stop();
   });
 
-  // p2's client reports its own death, killed by p1.
-  function killP2(p1: TestPlayer, p2: TestPlayer, gameId: string) {
-    p2.socket.emit("player died", {
-      playerId: p2.id,
-      gameId,
-      killerId: p1.id,
-      col: 3,
-      row: 4,
-    });
+  // The player places a bomb on its own cell and stays: its own fire kills it.
+  function bombSelf(player: TestPlayer) {
+    sendInput(player, 1, KEY_BOMB);
   }
 
-  it("player died → show tombstone for both", async () => {
-    const { p1, p2, gameId } = await startTwoPlayerGame(server.url);
-
-    const tombstones = Promise.all([
-      waitFor<ShowTombstone>(p1.socket, "show tombstone"),
-      waitFor<ShowTombstone>(p2.socket, "show tombstone"),
-    ]);
-    killP2(p1, p2, gameId);
-
-    for (const tombstone of await tombstones) {
-      expect(tombstone.player_id).toBe(p2.id);
-      expect(tombstone.col).toBe(3);
-      expect(tombstone.row).toBe(4);
+  // A running game with three players, so one death does not end it.
+  async function startThreePlayerGame() {
+    const players: TestPlayer[] = [];
+    for (const prefix of ["p1", "p2", "p3"]) {
+      const name = uniqueName(prefix);
+      const identity = { name, email: `${name}@example.com` };
+      await createUser(server.url, identity);
+      players.push(await connectPlayer(server.url, identity));
     }
-  });
+    const [p1, p2, p3] = players;
+    const { game_id: gameId } = await emitAck<{ game_id: string }>(
+      p1.socket,
+      "create game",
+      {
+        mapName: "small_map",
+        gameName: uniqueName("game"),
+        isPortalsEnabled: false,
+        isDelaySpoilEnabled: false,
+      },
+    );
+    for (let i = 0; i < players.length; i++) {
+      const updates = players
+        .slice(0, i + 1)
+        .map(player => waitFor(player.socket, "update game"));
+      players[i].socket.emit("enter pending game", gameId);
+      await Promise.all(updates);
+    }
+    const timerStarted = players.map(player =>
+      waitFor(player.socket, "start timer"),
+    );
+    p1.socket.emit("start timer", gameId);
+    await Promise.all(timerStarted);
+    const launched = players.map(player =>
+      waitFor<LaunchGame>(player.socket, "launch game"),
+    );
+    for (const player of players) {
+      player.socket.emit("start game", gameId);
+    }
+    await Promise.all(launched);
+    return { p1, p2, p3, gameId };
+  }
 
   it(
-    "the last player alive wins: player win, then end game once",
+    "a player in own fire dies → show tombstone, player win, end game win",
     async () => {
       const { p1, p2, gameId } = await startTwoPlayerGame(server.url);
 
-      const won = waitFor<PlayerWin>(p1.socket, "player win");
+      const tombstones = Promise.all([
+        waitFor<ShowTombstone>(p1.socket, "show tombstone", FUSE_TIMEOUT_MS),
+        waitFor<ShowTombstone>(p2.socket, "show tombstone", FUSE_TIMEOUT_MS),
+      ]);
+      const won = waitFor<PlayerWin>(p1.socket, "player win", FUSE_TIMEOUT_MS);
       const ended = waitFor<EndGame>(
         p1.socket,
         "end game",
         END_GAME_TIMEOUT_MS,
       );
-      killP2(p1, p2, gameId);
+      bombSelf(p2);
 
-      expect((await won).winner.id).toBe(p1.id);
+      const [tombstone, other] = await tombstones;
+      expect(tombstone.player_id).toBe(p2.id);
+      expect(tombstone.tombId).toEqual(expect.any(String));
+      expect(tombstone.t).toEqual(expect.any(Number));
+      expect(other).toEqual(tombstone);
+
+      const win = await won;
+      expect(win.winner.id).toBe(p1.id);
+      expect(win.t).toBe(tombstone.t);
+
       const end = await ended;
       expect(end.game_id).toBe(gameId);
       expect(typeof end.new_game_id).toBe("string");
       expect(end.reason).toBe("win");
+      expect(end.t).toBeGreaterThanOrEqual(tombstone.t);
 
-      await expectNoEvent(p1.socket, "end game", 2000);
+      await expectNoEvent(p1.socket, "end game", 1000);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "two players in one blast die in the same tick → end game draw and no player win",
+    async () => {
+      const { p1, p2, gameId } = await startTwoPlayerGame(server.url);
+      const game = await runningGame(gameId);
+      const [first, second] = game.players;
+      second.x = first.x;
+      second.y = first.y;
+
+      const tombstones: ShowTombstone[] = [];
+      p1.socket.on("show tombstone", (payload: ShowTombstone) => {
+        tombstones.push(payload);
+      });
+      const noWin = expectNoEvent(p1.socket, "player win", FUSE_TIMEOUT_MS);
+      const ended = waitFor<EndGame>(
+        p1.socket,
+        "end game",
+        END_GAME_TIMEOUT_MS,
+      );
+      bombSelf(first.id === p1.id ? p1 : p2);
+
+      const end = await ended;
+      await noWin;
+      expect(end.reason).toBe("draw");
+      expect(tombstones.map(entry => entry.player_id).sort()).toEqual(
+        [p1.id, p2.id].sort(),
+      );
+      expect(tombstones[0].t).toBe(tombstones[1].t);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it("no state after end game", async () => {
+    const { p1, p2, gameId } = await startTwoPlayerGame(server.url);
+    await waitFor(p1.socket, "state");
+
+    const ended = waitFor<EndGame>(p1.socket, "end game");
+    p2.socket.emit("leave game");
+    const end = await ended;
+    expect(end.game_id).toBe(gameId);
+    expect(end.reason).toBe("disconnect");
+    expect(end.t).toEqual(expect.any(Number));
+
+    await expectNoEvent(p1.socket, "state", 500);
+  });
+
+  it(
+    "input after death does nothing",
+    async () => {
+      const { p1, p3 } = await startThreePlayerGame();
+
+      const tombstone = waitFor<ShowTombstone>(
+        p1.socket,
+        "show tombstone",
+        FUSE_TIMEOUT_MS,
+      );
+      bombSelf(p3);
+      expect((await tombstone).player_id).toBe(p3.id);
+
+      // Imported here: a static import loads src before the test database.
+      const { default: Player } = await import("@/entity/player");
+      const queued = vi.spyOn(Player.prototype, "queueInput");
+      const noBomb = expectNoEvent(p1.socket, "show bomb", 500);
+      sendInput(p3, 2, KEY_RIGHT);
+      sendInput(p3, 3, KEY_BOMB);
+      await noBomb;
+      expect(queued).not.toHaveBeenCalled();
     },
     TEST_TIMEOUT_MS,
   );
@@ -90,11 +222,11 @@ describe("match end", () => {
   it(
     "end of match writes play stats",
     async () => {
-      const { p1, p2, gameId } = await startTwoPlayerGame(server.url);
+      const { p1, p2 } = await startTwoPlayerGame(server.url);
       const { default: PlayStats } = await import("@/db/models/PlayStats");
 
       const ended = waitFor(p1.socket, "end game", END_GAME_TIMEOUT_MS);
-      killP2(p1, p2, gameId);
+      bombSelf(p2);
       await ended;
 
       // Stats are written before the server sends "end game".
@@ -112,7 +244,7 @@ describe("match end", () => {
   it(
     "the next pending game keeps the room's texture pack",
     async () => {
-      const { p1, p2, gameId } = await startTwoPlayerGame(server.url, {
+      const { p1, p2 } = await startTwoPlayerGame(server.url, {
         texturePack: "classic",
       });
 
@@ -121,7 +253,7 @@ describe("match end", () => {
         "end game",
         END_GAME_TIMEOUT_MS,
       );
-      killP2(p1, p2, gameId);
+      bombSelf(p2);
       const end = await ended;
       expect(end.prevGameInfo.texturePack).toBe("classic");
 

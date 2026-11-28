@@ -1,7 +1,10 @@
 import { randomUUID } from "crypto";
 import { Socket as ClientSocket, io } from "socket.io-client";
+import { PROTOCOL_VERSION } from "@/constants";
+import type { Game } from "@/entity/game";
+import type { StateSnapshot } from "@/sim/match";
 
-export type { ClientSocket };
+export type { ClientSocket, StateSnapshot };
 
 export type TestPlayer = {
   socket: ClientSocket;
@@ -59,13 +62,25 @@ export async function createUser(
 
 // Connects a socket with the handshake auth the client sends
 // (Bomberman-2.0 src/utils/socket.ts). Resolves on "connect".
+// `protocol` overrides the protocol version; null leaves it out.
 export function connectPlayer(
   url: string,
-  { name, email, socketId }: Identity & { socketId?: string },
+  {
+    name,
+    email,
+    socketId,
+    protocol = PROTOCOL_VERSION,
+  }: Identity & { socketId?: string; protocol?: number | null },
 ): Promise<TestPlayer> {
   const id = socketId ?? randomUUID();
   const socket = io(url, {
-    auth: { socketId: id, email, name, picture: "" },
+    auth: {
+      socketId: id,
+      email,
+      name,
+      picture: "",
+      ...(protocol !== null && { protocol }),
+    },
     forceNew: true,
     reconnection: false,
     transports: ["websocket"],
@@ -107,6 +122,34 @@ export function waitFor<T>(
       reject(new Error(`timeout waiting for "${event}"`));
     }, timeoutMs);
     socket.once(event, handler);
+  });
+}
+
+// Sends one "input" (one client step): seq increases per player, keys is a
+// mask of the KEY_* bits.
+export function sendInput(player: TestPlayer, seq: number, keys: number): void {
+  player.socket.emit("input", { seq, keys });
+}
+
+// Resolves with the first "state" that matches `predicate`.
+export function waitForState(
+  socket: ClientSocket,
+  predicate: (state: StateSnapshot) => boolean,
+  timeoutMs = 2000,
+): Promise<StateSnapshot> {
+  return new Promise((resolve, reject) => {
+    const handler = (state: StateSnapshot) => {
+      if (predicate(state)) {
+        clearTimeout(timer);
+        socket.off("state", handler);
+        resolve(state);
+      }
+    };
+    const timer = setTimeout(() => {
+      socket.off("state", handler);
+      reject(new Error(`timeout waiting for a matching "state"`));
+    }, timeoutMs);
+    socket.on("state", handler);
   });
 }
 
@@ -152,6 +195,19 @@ type GameOptions = {
 };
 
 type CurrentGamePlayer = { id: string };
+export type LaunchPlayer = {
+  id: string;
+  idx: number;
+  x: number;
+  y: number;
+  isAlive: boolean;
+};
+export type LaunchGame = {
+  id: string;
+  protocol: number;
+  players: LaunchPlayer[];
+  shadow_map: number[][];
+};
 type UpdateGamePayload = { current_game: { players: CurrentGamePlayer[] } };
 
 // Drives two players from sign-in to a running game, in the order the client
@@ -167,6 +223,7 @@ export async function startTwoPlayerGame(
   p2: TestPlayer;
   gameId: string;
   game: unknown;
+  launch: LaunchGame;
 }> {
   const identities = [uniqueName("p1"), uniqueName("p2")].map(name => ({
     name,
@@ -219,13 +276,24 @@ export async function startTwoPlayerGame(
   // Each client sends "start game" when its countdown ends; the first one
   // starts the game, the server ignores the second one.
   const launched = Promise.all([
-    waitFor(p1.socket, "launch game"),
-    waitFor(p2.socket, "launch game"),
+    waitFor<LaunchGame>(p1.socket, "launch game"),
+    waitFor<LaunchGame>(p2.socket, "launch game"),
   ]);
   p1.socket.emit("start game", gameId);
   p2.socket.emit("start game", gameId);
-  await launched;
+  const [launch] = await launched;
 
   const game = await emitAck<unknown>(p1.socket, "get current game", gameId);
-  return { p1, p2, gameId, game };
+  return { p1, p2, gameId, game, launch };
+}
+
+// The server's own Game object of a running match (the test server runs in
+// this process). Tests use it to put players on chosen cells.
+export async function runningGame(gameId: string): Promise<Game> {
+  const { default: Play } = await import("@/play");
+  const game = Play.prototype.onGetCurrentGame.call(null, gameId);
+  if (!game) {
+    throw new Error(`game ${gameId} is not running`);
+  }
+  return game;
 }

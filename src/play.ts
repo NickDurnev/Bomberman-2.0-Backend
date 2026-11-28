@@ -3,24 +3,15 @@ import { v4 as uuidv4 } from "uuid";
 import {
   DELETE_PENDING_GAMES_INTERVAL,
   GAME_DURATION,
-  INITIAL_DELAY,
-  INITIAL_POWER,
   NO_KILL_PHRASES,
-  TILE_SIZE,
+  PROTOCOL_VERSION,
 } from "@/constants";
 import { Game } from "@/entity/game";
-import Player from "@/entity/player";
 import { getIo } from "@/io";
 import Lobby from "@/lobby";
-import {
-  BombDetails,
-  EndReason,
-  NewGamePayload,
-  PlayerPositionData,
-  PortalDetails,
-  SpoilDetails,
-  UserDetails,
-} from "@/types";
+import { startTickLoop } from "@/sim/loop";
+import { MatchSim, type SimDeath } from "@/sim/match";
+import { CustomSocket, EndReason, NewGamePayload } from "@/types";
 import { getRandomItem } from "@/utils";
 
 // The options the next pending game copies. texturePack is required here, so
@@ -47,57 +38,146 @@ const winGameInfos: Map<string, ReturnType<Play["addKillPhrases"]>> = new Map();
 // skipped.
 const endingGames: Set<string> = new Set();
 
-// Bomb fuses, per game. The queue belongs to the game, not to the owner's
-// connection: a bomb explodes by fuse after its owner leaves or disconnects.
-type BombQueueItem = {
-  bombId: string;
-  playerId: string;
-  gameId: string;
-  detonationTime: number;
-};
+// One simulation per running game, stepped by the tick loop below.
+const matchSims: Map<string, MatchSim> = new Map();
 
-const bombQueue: Map<string, BombQueueItem[]> = new Map();
+function gameDataOf(game: Game): NextGameData {
+  return {
+    mapName: game.mapName,
+    gameName: game.name,
+    isPortalsEnabled: game.isPortalsEnabled,
+    isDelaySpoilEnabled: game.isDelaySpoilEnabled,
+    texturePack: game.texturePack,
+  };
+}
 
-function detonateBomb({ bomb_id, playerId, gameId }: BombDetails) {
+function addKillPhrases(currentGame: Game) {
+  const players = currentGame.players.map(player => {
+    if (player.kills.length > 0) {
+      return player;
+    }
+    return { ...player, noKillPhrase: getRandomItem(NO_KILL_PHRASES) };
+  });
+  return { ...currentGame, players };
+}
+
+async function endGame({
+  game_id,
+  gameData,
+  winnerId = null,
+  isProcessStats = true,
+  delay,
+  reason,
+}: EndGameArgs) {
+  const currentGame = runningGames.get(game_id);
+  if (!currentGame || endingGames.has(game_id)) {
+    return;
+  }
+  endingGames.add(game_id);
+
+  if (isProcessStats) {
+    // A stats failure must not block the end: the game is already in
+    // endingGames, so no other end can run for it.
+    try {
+      await currentGame.processGameStats(winnerId);
+    } catch (error: unknown) {
+      if (error instanceof Error) {
+        console.error(error.message);
+      }
+    }
+  }
+
+  const prevGameInfo = winGameInfos.get(game_id) ?? addKillPhrases(currentGame);
+
+  setTimeout(() => {
+    const newGame = Lobby.createPendingGame(gameData);
+    const t = matchSims.get(game_id)?.tick ?? null;
+    runningGames.delete(game_id);
+    matchSims.delete(game_id);
+    winGameInfos.delete(game_id);
+    endingGames.delete(game_id);
+
+    getIo().sockets.to(game_id).emit("end game", {
+      game_id: game_id,
+      new_game_id: newGame.id,
+      prevGameInfo,
+      reason,
+      t,
+    });
+  }, delay * 1000);
+}
+
+// The deaths the simulation decided in tick t. The outcome (top-3, win, draw)
+// is judged once, after every death of the tick is applied, so players who
+// die in the same tick end the match in a draw.
+function applyDeaths(gameId: string, deaths: SimDeath[], t: number) {
   const currentGame = runningGames.get(gameId);
-  if (!currentGame) {
+  if (!currentGame || deaths.length === 0) {
     return;
   }
 
-  const bomb = currentGame.bombs.get(bomb_id);
-  if (bomb) {
-    const blastedCells = bomb.detonate();
-    currentGame.deleteBomb(bomb_id);
+  for (const { playerId, killerId, col, row } of deaths) {
+    const tombId = uuidv4();
+    currentGame.addTombStone({ tombId, row, col });
+    getIo()
+      .sockets.to(gameId)
+      .emit("show tombstone", { player_id: playerId, tombId, col, row, t });
 
-    getIo().sockets.to(gameId).emit("detonate bomb", {
-      bomb_id: bomb.id,
-      playerId,
-      blastedCells,
+    currentGame.players.find(player => player.id === playerId)?.dead();
+    currentGame.players.find(player => player.id === killerId)?.kill(playerId);
+  }
+
+  const alivePlayers = currentGame.players.filter(player => player.isAlive);
+  if (alivePlayers.length === 3) {
+    currentGame.markTop3();
+  }
+
+  const gameData = gameDataOf(currentGame);
+  const prevGameInfo = addKillPhrases(currentGame);
+
+  if (alivePlayers.length === 1) {
+    const [winner] = alivePlayers;
+    winGameInfos.set(gameId, prevGameInfo);
+    getIo().sockets.to(gameId).emit("player win", { winner, prevGameInfo, t });
+    endGame({
+      game_id: gameId,
+      gameData,
+      winnerId: winner.id,
+      delay: 5,
+      reason: "win",
     });
+  }
+
+  if (alivePlayers.length === 0) {
+    endGame({ game_id: gameId, gameData, delay: 2, reason: "draw" });
   }
 }
 
-// Process the bomb queue every 100ms
-setInterval(() => {
-  const now = Date.now();
-  for (const [gameId, queue] of bombQueue) {
+// One loop steps every running game: events of the tick, then its deaths,
+// then the snapshot. A game that left runningGames is never stepped again,
+// so nothing follows its "end game".
+startTickLoop(() => {
+  for (const [gameId, sim] of matchSims) {
     if (!runningGames.has(gameId)) {
-      bombQueue.delete(gameId);
+      matchSims.delete(gameId);
       continue;
     }
-    for (const item of queue.filter(item => item.detonationTime <= now)) {
-      detonateBomb({
-        bomb_id: item.bombId,
-        playerId: item.playerId,
-        gameId: item.gameId,
-      });
+    // One failing game must not stop the loop for the others.
+    try {
+      const room = getIo().sockets.to(gameId);
+      const result = sim.step();
+      for (const event of result.events) {
+        room.emit(event.name, event.payload);
+      }
+      applyDeaths(gameId, result.deaths, result.t);
+      room.emit("state", result.state);
+    } catch (error: unknown) {
+      if (error instanceof Error) {
+        console.error(error.message);
+      }
     }
-    bombQueue.set(
-      gameId,
-      queue.filter(item => item.detonationTime > now),
-    );
   }
-}, 100).unref();
+});
 
 class Play {
   socket_game_id: string | null = null;
@@ -154,80 +234,56 @@ class Play {
     }
     game.start();
     runningGames.set(game.id, game);
+    // Before "launch game": MatchSim gives each player its idx.
+    matchSims.set(game.id, new MatchSim(game));
 
     // Time limit. endGame skips the game if it already ended.
     setTimeout(() => {
       this.endGame({
         game_id: game.id,
-        gameData: {
-          mapName: game.mapName,
-          gameName: game.name,
-          isPortalsEnabled: game.isPortalsEnabled,
-          isDelaySpoilEnabled: game.isDelaySpoilEnabled,
-          texturePack: game.texturePack,
-        },
+        gameData: gameDataOf(game),
         delay: 0,
         reason: "timeout",
         isProcessStats: false,
       });
     }, GAME_DURATION * 1000);
-    getIo().sockets.in(game.id).emit("launch game", game);
+    getIo()
+      .sockets.in(game.id)
+      .emit("launch game", { ...game, protocol: PROTOCOL_VERSION });
   }
 
   onGetCurrentGame(game_id: string) {
     return runningGames.get(game_id);
   }
 
-  async endGame({
-    game_id,
-    gameData,
-    winnerId = null,
-    isProcessStats = true,
-    delay,
-    reason,
-  }: EndGameArgs) {
-    const currentGame = runningGames.get(game_id);
-    if (!currentGame || endingGames.has(game_id)) {
-      return;
-    }
-    endingGames.add(game_id);
-
-    if (isProcessStats) {
-      // A stats failure must not block the end: the game is already in
-      // endingGames, so no other end can run for it.
-      try {
-        await currentGame.processGameStats(winnerId);
-      } catch (error: unknown) {
-        if (error instanceof Error) {
-          console.error(error.message);
-        }
-      }
-    }
-
-    const prevGameInfo =
-      winGameInfos.get(game_id) ?? this.addKillPhrases(currentGame);
-
-    setTimeout(() => {
-      const newGame = Lobby.createPendingGame(gameData);
-      runningGames.delete(game_id);
-      winGameInfos.delete(game_id);
-      endingGames.delete(game_id);
-
-      getIo().sockets.to(game_id).emit("end game", {
-        game_id: game_id,
-        new_game_id: newGame.id,
-        prevGameInfo,
-        reason,
-      });
-    }, delay * 1000);
+  endGame(args: EndGameArgs) {
+    return endGame(args);
   }
 
-  updatePlayerPosition({ x, y, playerId, gameId }: PlayerPositionData) {
-    const coordinates = { x, y };
-
-    this.broadcast
-      .to(gameId)
-      .emit("move player", { player_id: playerId, ...coordinates });
+  // One client step. Identity comes from the socket, not the payload.
+  onInput(data: unknown, client: CustomSocket) {
+    const { seq, keys } = (data ?? {}) as { seq?: unknown; keys?: unknown };
+    if (
+      !Number.isInteger(seq) ||
+      (seq as number) <= 0 ||
+      !Number.isInteger(keys) ||
+      (keys as number) < 0 ||
+      (keys as number) >= 32
+    ) {
+      return;
+    }
+    const gameId = client.socket_game_id;
+    const currentGame = gameId ? runningGames.get(gameId) : undefined;
+    if (!gameId || !currentGame || endingGames.has(gameId)) {
+      return;
+    }
+    const player = currentGame.players.find(
+      entry => entry.id === client.customId,
+    );
+    if (!player?.isAlive) {
+      return;
+    }
+    player.queueInput(seq as number, keys as number);
   }
 
   onDisconnectFromGame(playerId: string) {
@@ -249,13 +305,7 @@ class Play {
       ) {
         this.endGame({
           game_id: this.socket_game_id,
-          gameData: {
-            mapName: currentGame.mapName,
-            gameName: currentGame.name,
-            isPortalsEnabled: currentGame.isPortalsEnabled,
-            isDelaySpoilEnabled: currentGame.isDelaySpoilEnabled,
-            texturePack: currentGame.texturePack,
-          },
+          gameData: gameDataOf(currentGame),
           delay: 0,
           reason: livingCount === 1 ? "disconnect" : "draw",
           isProcessStats: false,
@@ -268,200 +318,8 @@ class Play {
     }
   }
 
-  createBomb({ col, row, playerId, gameId }: UserDetails) {
-    const currentGame = runningGames.get(gameId);
-    if (!currentGame) {
-      return;
-    }
-
-    const currentPlayer = currentGame.players.find(
-      player => player.id === playerId,
-    );
-    const bomb = currentGame.addBomb({
-      col,
-      row,
-      power: currentPlayer?.power ?? INITIAL_POWER,
-      delay: currentPlayer?.delay ?? INITIAL_DELAY,
-    });
-
-    if (bomb) {
-      const queue = bombQueue.get(gameId) ?? [];
-      queue.push({
-        bombId: bomb.id,
-        playerId,
-        gameId,
-        detonationTime: Date.now() + bomb.delay,
-      });
-      bombQueue.set(gameId, queue);
-
-      getIo().sockets.to(gameId).emit("show bomb", {
-        bomb_id: bomb.id,
-        playerId,
-        col: bomb.col,
-        row: bomb.row,
-        delay: bomb.delay,
-      });
-    }
-  }
-
   addKillPhrases(currentGame: Game) {
-    const players = currentGame.players.map(player => {
-      if (player.kills.length > 0) {
-        return player;
-      } else {
-        return {
-          ...player,
-          noKillPhrase: getRandomItem(NO_KILL_PHRASES),
-        };
-      }
-    });
-
-    const prevGameInfo = {
-      ...currentGame,
-      players,
-    };
-
-    return prevGameInfo;
-  }
-
-  onBlastVsBomb({ bomb_id, playerId, gameId }: BombDetails) {
-    detonateBomb({ bomb_id, playerId, gameId });
-  }
-
-  onPickUpSpoil({ spoil_id, playerId, gameId }: SpoilDetails) {
-    const currentGame = runningGames.get(gameId);
-    if (!currentGame) {
-      return;
-    }
-
-    const currentPlayer = currentGame.players.find(
-      player => player.id === playerId,
-    );
-    const spoil = currentGame.findSpoil(spoil_id);
-
-    if (spoil) {
-      currentGame.deleteSpoil(spoil.id);
-      currentPlayer?.pickSpoil(spoil.spoil_type);
-
-      getIo().sockets.to(gameId).emit("spoil was picked", {
-        player_id: currentPlayer?.id,
-        spoil_id: spoil.id,
-        spoil_type: spoil.spoil_type,
-      });
-    }
-  }
-
-  onUsePortal({ portal_id, playerId, gameId }: PortalDetails) {
-    const currentGame = runningGames.get(gameId);
-    if (!currentGame) {
-      return;
-    }
-
-    const currentPlayer = currentGame.players.find(
-      player => player.id === playerId,
-    );
-    const portals = Array.from(currentGame.getPortals().values());
-    if (portals.length <= 1) {
-      return;
-    }
-
-    const currentPortal = currentGame.findPortal(portal_id);
-    if (!currentPortal) {
-      return;
-    }
-
-    // Filter out the current portal
-    const otherPortals = portals.filter(portal => portal.id !== portal_id);
-
-    // Randomly select another portal
-    const randomIndex = Math.floor(Math.random() * otherPortals.length);
-    const randomPortal = otherPortals[randomIndex];
-
-    // Get the coordinates of the selected portal
-    const { row, col } = randomPortal;
-
-    if (randomPortal) {
-      //Update player position
-      getIo()
-        .sockets.to(gameId)
-        .emit("teleport player", {
-          player_id: currentPlayer?.id,
-          x: col * TILE_SIZE + TILE_SIZE / 2,
-          y: row * TILE_SIZE + TILE_SIZE / 2,
-        });
-    }
-  }
-
-  onPlayerDied({ col, row, playerId, gameId, killerId }: UserDetails) {
-    const currentGame = runningGames.get(gameId);
-    if (!currentGame) {
-      return;
-    }
-
-    const tombId = uuidv4();
-
-    currentGame.addTombStone({ tombId, row, col });
-
-    getIo()
-      .sockets.to(gameId)
-      .emit("show tombstone", { player_id: playerId, tombId, col, row });
-
-    const currentPlayer = currentGame.players.find(
-      player => player.id === playerId,
-    );
-    currentPlayer?.dead();
-
-    const currentKiller = currentGame.players.find(
-      player => player.id === killerId,
-    );
-    currentKiller?.kill(playerId);
-
-    let alivePlayersCount = 0;
-    let alivePlayer: Player | null = null;
-
-    for (const player of Object.values(currentGame.players)) {
-      if (player.isAlive) {
-        alivePlayersCount += 1;
-        alivePlayer = player;
-      }
-    }
-
-    if (alivePlayersCount === 3) {
-      currentGame.markTop3();
-    }
-
-    const currentGameData = {
-      mapName: currentGame.mapName,
-      gameName: currentGame.name,
-      isPortalsEnabled: currentGame.isPortalsEnabled,
-      isDelaySpoilEnabled: currentGame.isDelaySpoilEnabled,
-      texturePack: currentGame.texturePack,
-    };
-
-    const prevGameInfo = this.addKillPhrases(currentGame);
-
-    if (alivePlayersCount < 2 && alivePlayer) {
-      winGameInfos.set(gameId, prevGameInfo);
-      getIo()
-        .sockets.to(gameId)
-        .emit("player win", { winner: alivePlayer, prevGameInfo });
-      this.endGame({
-        game_id: gameId,
-        gameData: currentGameData,
-        winnerId: alivePlayer.id,
-        delay: 5,
-        reason: "win",
-      });
-    }
-
-    if (!alivePlayersCount) {
-      this.endGame({
-        game_id: gameId,
-        gameData: currentGameData,
-        delay: 2,
-        reason: "draw",
-      });
-    }
+    return addKillPhrases(currentGame);
   }
 }
 
@@ -475,6 +333,7 @@ export function cleanupRunningGames(games: Map<string, Game>, now: number) {
       age >= DELETE_PENDING_GAMES_INTERVAL * 1000
     ) {
       games.delete(gameId);
+      matchSims.delete(gameId);
     }
   }
 }

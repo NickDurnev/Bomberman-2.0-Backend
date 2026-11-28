@@ -1,12 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { INITIAL_DELAY } from "@/constants";
+import { KEY_BOMB } from "@/sim/step";
 import type { EndReason } from "@/types";
 import type { TestPlayer } from "../helpers/players";
 import {
   connectPlayer,
   createUser,
   emitAck,
+  sendInput,
   startTwoPlayerGame,
   uniqueName,
   waitFor,
@@ -116,19 +118,10 @@ describe("disconnect and re-join", () => {
   });
 
   it("a bomb of a disconnected player still explodes by fuse", async () => {
-    const { p1, p2, gameId } = await startThreePlayerGame();
-    const game = await emitAck<CurrentGame>(
-      p2.socket,
-      "get current game",
-      gameId,
-    );
-    const spawn = game.players.find(player => player.id === p2.id)?.spawnOnGrid;
-    if (!spawn) {
-      throw new Error("p2 has no spawn");
-    }
+    const { p1, p2 } = await startThreePlayerGame();
 
     const shown = waitFor(p1.socket, "show bomb");
-    p2.socket.emit("create bomb", { playerId: p2.id, gameId, ...spawn });
+    sendInput(p2, 1, KEY_BOMB);
     await shown;
     const told = waitFor<PlayerDisconnect>(p1.socket, "player disconnect");
     p2.socket.disconnect();
@@ -161,12 +154,7 @@ describe("disconnect and re-join", () => {
     expect((await told).player_id).toBe(p3.id);
 
     const shown = waitFor<{ playerId: string }>(p2.socket, "show bomb");
-    p1.socket.emit("create bomb", {
-      playerId: p1.id,
-      gameId,
-      col: 1,
-      row: 1,
-    });
+    sendInput(p1, 1, KEY_BOMB);
     expect((await shown).playerId).toBe(p1.id);
 
     const game = await emitAck<CurrentGame>(
@@ -190,22 +178,21 @@ describe("disconnect and re-join", () => {
     expect(payload.reason).toBe("disconnect");
   });
 
-  // p2 dies (killed by p1) and stays in the game as a dead player.
-  async function killP2(p1: TestPlayer, p2: TestPlayer, gameId: string) {
-    const tombstone = waitFor(p1.socket, "show tombstone");
-    p2.socket.emit("player died", {
-      playerId: p2.id,
-      gameId,
-      killerId: p1.id,
-      col: 3,
-      row: 4,
-    });
+  // p2 dies in the fire of its own bomb and stays in the game as a dead
+  // player.
+  async function killP2(p1: TestPlayer, p2: TestPlayer) {
+    const tombstone = waitFor(
+      p1.socket,
+      "show tombstone",
+      INITIAL_DELAY + 1500,
+    );
+    sendInput(p2, 1, KEY_BOMB);
     await tombstone;
   }
 
   it("leave game by the last living opponent ends the match with reason disconnect", async () => {
     const { p1, p2, p3, gameId } = await startThreePlayerGame();
-    await killP2(p1, p2, gameId);
+    await killP2(p1, p2);
 
     const ended = waitFor<EndGame>(p1.socket, "end game", 2000);
     p3.socket.emit("leave game");
@@ -217,7 +204,7 @@ describe("disconnect and re-join", () => {
 
   it("a disconnect by the last living opponent ends the match with reason disconnect", async () => {
     const { p1, p2, p3, gameId } = await startThreePlayerGame();
-    await killP2(p1, p2, gameId);
+    await killP2(p1, p2);
 
     const ended = waitFor<EndGame>(p1.socket, "end game", 2000);
     p3.socket.disconnect();
@@ -227,7 +214,7 @@ describe("disconnect and re-join", () => {
     expect(payload.reason).toBe("disconnect");
   });
 
-  // The bomb queue is per game: a connection starts no timer, so nothing
+  // The tick loop is per process: a connection starts no timer, so nothing
   // leaks when it closes.
   it("a connection starts no interval", async () => {
     const spy = vi.spyOn(global, "setInterval");
