@@ -56,7 +56,7 @@ function addKillPhrases(currentGame: Game) {
     if (player.kills.length > 0) {
       return player;
     }
-    return { ...player, noKillPhrase: getRandomItem(NO_KILL_PHRASES) };
+    return { ...player.toJSON(), noKillPhrase: getRandomItem(NO_KILL_PHRASES) };
   });
   return { ...currentGame, players };
 }
