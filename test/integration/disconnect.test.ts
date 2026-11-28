@@ -117,6 +117,24 @@ describe("disconnect and re-join", () => {
     );
   });
 
+  it("player disconnect with another player's id does not remove that player", async () => {
+    const { p1, p2, p3, gameId } = await startThreePlayerGame();
+
+    // The server uses the sender's identity: p1 leaves, p2 stays.
+    const told = waitFor<PlayerDisconnect>(p3.socket, "player disconnect");
+    p1.socket.emit("player disconnect", { player_id: p2.id });
+    expect((await told).player_id).toBe(p1.id);
+
+    const game = await emitAck<CurrentGame>(
+      p3.socket,
+      "get current game",
+      gameId,
+    );
+    expect(game.players.map(player => player.id).sort()).toEqual(
+      [p2.id, p3.id].sort(),
+    );
+  });
+
   it("a bomb of a disconnected player still explodes by fuse", async () => {
     const { p1, p2 } = await startThreePlayerGame();
 

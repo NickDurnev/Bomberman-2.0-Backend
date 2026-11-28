@@ -131,8 +131,9 @@ export function createServer(): {
       playerPlayInstance.onLeaveGame(client.customId || ""),
     );
 
-    client.on("player disconnect", data =>
-      playerPlayInstance.onDisconnectFromGame(data.player_id),
+    // Identity comes from the socket: the payload player_id is ignored.
+    client.on("player disconnect", () =>
+      playerPlayInstance.onDisconnectFromGame(client.customId || ""),
     );
 
     client.on("joinRoom", data => {
