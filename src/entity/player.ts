@@ -81,6 +81,17 @@ class Player {
     }
   }
 
+  // Drops queued input and the hold. lastSeq moves to the newest queued seq,
+  // so the client reconciliation drops that history.
+  discardInputs() {
+    if (this.inputs.length) {
+      this.lastSeq = this.inputs[this.inputs.length - 1].seq;
+    }
+    this.inputs = [];
+    this.lastKeys = 0;
+    this.holdLeft = 0;
+  }
+
   nextKeys(): number {
     const input = this.inputs.shift();
     if (input) {

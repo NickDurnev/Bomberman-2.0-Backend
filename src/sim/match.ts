@@ -133,7 +133,11 @@ export class MatchSim {
     const events: SimEvent[] = [];
 
     for (const player of this.game.players) {
-      if (!player.isAlive || t < player.transitUntil) {
+      if (!player.isAlive) {
+        continue;
+      }
+      if (t < player.transitUntil) {
+        player.discardInputs();
         continue;
       }
       const keys = player.nextKeys();
@@ -230,8 +234,7 @@ export class MatchSim {
     }
     const body = bodyBox(player.x, player.y);
     const entry = portals.find(
-      portal =>
-        overlapArea(body, cellBox(portal.col, portal.row, TILE_SIZE)) > 0,
+      portal => overlapArea(body, cellBox(portal.col, portal.row)) > 0,
     );
     if (!entry) {
       return;
@@ -241,6 +244,7 @@ export class MatchSim {
     player.x = exit.col * TILE_SIZE + TILE_SIZE / 2;
     player.y = exit.row * TILE_SIZE + TILE_SIZE / 2;
     player.walkOff = [];
+    player.discardInputs();
     player.lastTeleportTick = t;
     player.transitUntil = t + msToTicks(PORTAL_DELAY_STEP);
     events.push({

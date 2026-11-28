@@ -387,5 +387,41 @@ describe("MatchSim", () => {
       expect(results.flatMap(r => r.deaths)).toEqual([]);
       expect(named(results, "show bomb")).toHaveLength(0);
     });
+
+    it("a body that overlaps the 35 px cell but not the 27 px box does not teleport", () => {
+      const { game, sim, p0 } = setup();
+      game.addPortal(new Portal(ROW, 3));
+      game.addPortal(new Portal(ROW, 8));
+      // Portal box 27 px: x 108..135. Body left edge 137 is inside the cell (..140) only.
+      p0.x = 137 + 16;
+      p0.y = ROW * TILE_SIZE + TILE_SIZE / 2;
+      expect(named(sim.step(), "teleport player")).toHaveLength(0);
+    });
+
+    it("input queued before or during transit does not play back", () => {
+      const { game, sim, p0 } = setup();
+      game.addPortal(new Portal(ROW, 3));
+      game.addPortal(new Portal(ROW, 8));
+      press(p0, KEY_RIGHT);
+      press(p0, KEY_RIGHT);
+      sim.step();
+      expect(p0.transitUntil).toBe(16);
+      const lastQueued = seq;
+      press(p0, KEY_RIGHT);
+      stepUntil(sim, 17);
+      expect(p0.lastSeq).toBe(lastQueued + 1);
+      const { x, y } = p0;
+      stepUntil(sim, 25);
+      expect(p0.x).toBe(x);
+      expect(p0.y).toBe(y);
+    });
+
+    it("killer tie-break: equal startTick, lower bombSeq wins", () => {
+      const { sim, p0 } = setup();
+      addFire(sim, "pHigh", 7, 1);
+      addFire(sim, "pLow", 3, 1);
+      overlap(p0, 20);
+      expect(sim.step().deaths[0].killerId).toBe("pLow");
+    });
   });
 });
