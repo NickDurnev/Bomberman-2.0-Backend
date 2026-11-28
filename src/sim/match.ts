@@ -4,6 +4,8 @@ import {
   FIRE_TICKS,
   MAX_SPEED,
   msToTicks,
+  PORTAL_DELAY,
+  PORTAL_DELAY_STEP,
   STEP_SPEED,
   TILE_SIZE,
 } from "@/constants";
@@ -11,6 +13,7 @@ import type { BlastedCell, Bomb } from "@/entity/bomb";
 import type { Game } from "@/entity/game";
 import type Player from "@/entity/player";
 import {
+  BODY_SIZE,
   bodyBox,
   cellBox,
   KEY_BOMB,
@@ -96,7 +99,7 @@ export function bombCooldownMs(speed: number): number {
 // One match, stepped one tick at a time. Pure: no sockets, no timers.
 export class MatchSim {
   readonly game: Game;
-  // Used by portals (B5) to pick the exit.
+  // Picks the portal exit.
   readonly random: () => number;
   private currentTick = 0;
   private bombSeq = 0;
@@ -148,10 +151,108 @@ export class MatchSim {
       fire => t < fire.startTick + FIRE_TICKS,
     );
 
-    // Deaths, pick-ups and portals arrive in B5.
-    const deaths: SimDeath[] = [];
+    const deaths = this.decideDeaths(t);
+    for (const player of this.game.players) {
+      if (!player.isAlive || t < player.transitUntil) {
+        continue;
+      }
+      this.pickUpSpoils(player, t, events);
+      this.tryPortal(player, t, events);
+    }
 
     return { t, events, deaths, state: this.snapshot(t) };
+  }
+
+  // Every living player is judged against this tick's fire before any dies.
+  private decideDeaths(t: number): SimDeath[] {
+    const deaths: SimDeath[] = [];
+    const minOverlap = (BODY_SIZE * BODY_SIZE) / 10;
+    for (const player of this.game.players) {
+      if (!player.isAlive || t < player.transitUntil) {
+        continue;
+      }
+      const body = bodyBox(player.x, player.y);
+      let killer: FireCell | undefined;
+      for (const fire of this.fireCells) {
+        if (overlapArea(body, cellBox(fire.col, fire.row)) < minOverlap) {
+          continue;
+        }
+        if (
+          !killer ||
+          fire.startTick < killer.startTick ||
+          (fire.startTick === killer.startTick && fire.bombSeq < killer.bombSeq)
+        ) {
+          killer = fire;
+        }
+      }
+      if (killer) {
+        deaths.push({
+          playerId: player.id,
+          killerId: killer.ownerId,
+          col: Math.floor(player.x / TILE_SIZE),
+          row: Math.floor(player.y / TILE_SIZE),
+        });
+      }
+    }
+    for (const death of deaths) {
+      this.game.players.find(p => p.id === death.playerId)?.dead();
+    }
+    return deaths;
+  }
+
+  private pickUpSpoils(player: Player, t: number, events: SimEvent[]) {
+    const body = bodyBox(player.x, player.y);
+    for (const spoil of [...this.game.spoils.values()]) {
+      if (overlapArea(body, cellBox(spoil.col, spoil.row, TILE_SIZE)) <= 0) {
+        continue;
+      }
+      player.pickSpoil(spoil.spoil_type);
+      this.game.deleteSpoil(spoil.id);
+      events.push({
+        name: "spoil was picked",
+        payload: {
+          player_id: player.id,
+          spoil_id: spoil.id,
+          spoil_type: spoil.spoil_type,
+          t,
+        },
+      });
+    }
+  }
+
+  private tryPortal(player: Player, t: number, events: SimEvent[]) {
+    if (t - player.lastTeleportTick < msToTicks(PORTAL_DELAY)) {
+      return;
+    }
+    const portals = [...this.game.getPortals().values()];
+    if (portals.length < 2) {
+      return;
+    }
+    const body = bodyBox(player.x, player.y);
+    const entry = portals.find(
+      portal =>
+        overlapArea(body, cellBox(portal.col, portal.row, TILE_SIZE)) > 0,
+    );
+    if (!entry) {
+      return;
+    }
+    const others = portals.filter(portal => portal !== entry);
+    const exit = others[Math.floor(this.random() * others.length)];
+    player.x = exit.col * TILE_SIZE + TILE_SIZE / 2;
+    player.y = exit.row * TILE_SIZE + TILE_SIZE / 2;
+    player.walkOff = [];
+    player.lastTeleportTick = t;
+    player.transitUntil = t + msToTicks(PORTAL_DELAY_STEP);
+    events.push({
+      name: "teleport player",
+      payload: {
+        player_id: player.id,
+        x: player.x,
+        y: player.y,
+        t,
+        until: player.transitUntil,
+      },
+    });
   }
 
   private isSolidTile(col: number, row: number): boolean {

@@ -1,8 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { TILE_SIZE } from "@/constants";
+import { DT, SPEED, TILE_SIZE } from "@/constants";
 import { Game } from "@/entity/game";
 import Player from "@/entity/player";
-import { MatchSim, type SimEvent, type TickResult } from "@/sim/match";
+import { Portal } from "@/entity/portal";
+import { Spoil } from "@/entity/spoil";
+import {
+  type FireCell,
+  MatchSim,
+  type SimEvent,
+  type TickResult,
+} from "@/sim/match";
 import { KEY_BOMB, KEY_RIGHT } from "@/sim/step";
 
 // small_map row 5, cols 3..10 is an open corridor; row 3, cols 5..8 too.
@@ -189,8 +196,12 @@ describe("MatchSim", () => {
     const { sim, p0 } = setup();
     press(p0, KEY_BOMB);
     sim.step();
+    // Fire kills now: keep p0 out of the death check on tick 61, then let it
+    // place a bomb on tick 62 (placement runs before the death check).
+    stepUntil(sim, 60);
+    p0.transitUntil = 62;
+    sim.step();
     moveTo(p0, 4, ROW);
-    stepUntil(sim, 61);
     expect(sim.fire.some(f => f.col === 4 && f.row === ROW)).toBe(true);
     press(p0, KEY_BOMB);
     const placed = sim.step();
@@ -226,5 +237,155 @@ describe("MatchSim", () => {
     expect(detonations).toHaveLength(1);
     expect(detonations[0].payload).toMatchObject({ playerId: "p0", t: 61 });
     expect(results[results.length - 1].state.p).toHaveLength(1);
+  });
+
+  describe("deaths, pick-ups and portals", () => {
+    // Fire cell (8, ROW): its box is x 284..311, y 179..206.
+    function addFire(
+      sim: MatchSim,
+      ownerId: string,
+      bombSeq: number,
+      startTick = sim.tick + 1,
+      col = 8,
+    ): void {
+      (sim.fire as FireCell[]).push({
+        col,
+        row: ROW,
+        ownerId,
+        startTick,
+        bombSeq,
+      });
+    }
+
+    // Puts the body at the right edge of fire cell (8, ROW), overlapping
+    // w px in x and 10 px in y.
+    function overlap(player: Player, w: number) {
+      player.x = 311 - w + 16;
+      player.y = 206 - 10 + 16;
+    }
+
+    it("death needs 10 % overlap", () => {
+      const { sim, p0 } = setup();
+      addFire(sim, "p1", 1);
+      overlap(p0, 10);
+      const first = sim.step();
+      expect(first.deaths).toEqual([]);
+      expect(p0.isAlive).toBe(true);
+      overlap(p0, 10.3);
+      const second = sim.step();
+      expect(second.deaths).toEqual([
+        { playerId: "p0", killerId: "p1", col: 9, row: 6 },
+      ]);
+      expect(p0.isAlive).toBe(false);
+    });
+
+    it("killer is the earliest fire", () => {
+      const { sim, p0 } = setup();
+      addFire(sim, "pB", 5, 1);
+      addFire(sim, "pA", 9, 1);
+      addFire(sim, "pOld", 12, 0, 8);
+      overlap(p0, 20);
+      const result = sim.step();
+      expect(result.deaths[0].killerId).toBe("pOld");
+    });
+
+    it("two players die in one tick", () => {
+      const { sim, game } = setup();
+      addFire(sim, "p0", 1);
+      overlap(game.players[0], 20);
+      overlap(game.players[1], 20);
+      const result = sim.step();
+      expect(result.deaths.map(d => d.playerId)).toEqual(["p0", "p1"]);
+      expect(result.state.p).toHaveLength(0);
+    });
+
+    it("dead players send no input effect", () => {
+      const { sim, p0 } = setup();
+      p0.dead();
+      const x = p0.x;
+      press(p0, KEY_RIGHT | KEY_BOMB);
+      const result = sim.step();
+      expect(p0.x).toBe(x);
+      expect(named(result, "show bomb")).toHaveLength(0);
+      expect(sim.game.bombs.size).toBe(0);
+    });
+
+    it("pick-up applies SPEED and emits spoil was picked", () => {
+      const { game, sim, p0 } = setup();
+      const spoil = new Spoil(ROW, 4, false);
+      spoil.spoil_type = SPEED;
+      game.addSpoil(spoil);
+      moveTo(p0, 4, ROW);
+      const result = sim.step();
+      expect(named(result, "spoil was picked")[0].payload).toEqual({
+        player_id: "p0",
+        spoil_id: spoil.id,
+        spoil_type: SPEED,
+        t: 1,
+      });
+      expect(game.findSpoil(spoil.id)).toBeUndefined();
+      expect(p0.speed).toBe(175);
+      const x = p0.x;
+      p0.queueInput(100, KEY_RIGHT);
+      sim.step();
+      expect(p0.x - x).toBeCloseTo(175 * DT, 5);
+    });
+
+    it("a player who dies this tick does not pick up", () => {
+      const { game, sim, p0 } = setup();
+      const spoil = new Spoil(ROW, 9, false);
+      game.addSpoil(spoil);
+      addFire(sim, "p1", 1);
+      overlap(p0, 20);
+      const result = sim.step();
+      expect(result.deaths).toHaveLength(1);
+      expect(named(result, "spoil was picked")).toHaveLength(0);
+    });
+
+    it("portal teleports with until = t + 15 and blocks the next 90 ticks", () => {
+      const { game, sim, p0 } = setup();
+      game.addPortal(new Portal(ROW, 3));
+      game.addPortal(new Portal(ROW, 8));
+      const first = sim.step();
+      const tele = named(first, "teleport player");
+      expect(tele).toHaveLength(1);
+      expect(tele[0].payload).toEqual({
+        player_id: "p0",
+        x: 8 * TILE_SIZE + 17.5,
+        y: ROW * TILE_SIZE + 17.5,
+        t: 1,
+        until: 16,
+      });
+      expect(p0.x).toBe(8 * TILE_SIZE + 17.5);
+      expect(p0.transitUntil).toBe(16);
+      expect(p0.lastTeleportTick).toBe(1);
+      const results = stepUntil(sim, 90);
+      expect(named(results, "teleport player")).toHaveLength(0);
+      const again = sim.step();
+      expect(again.t).toBe(91);
+      expect(named(again, "teleport player")).toHaveLength(1);
+    });
+
+    it("one portal alone does not teleport", () => {
+      const { game, sim } = setup();
+      game.addPortal(new Portal(ROW, 3));
+      expect(named(sim.step(), "teleport player")).toHaveLength(0);
+    });
+
+    it("in transit the player ignores input and survives fire", () => {
+      const { game, sim, p0 } = setup();
+      game.addPortal(new Portal(ROW, 3));
+      game.addPortal(new Portal(ROW, 8));
+      sim.step();
+      const { x, y } = p0;
+      addFire(sim, "p1", 1);
+      p0.queueInput(50, KEY_RIGHT | KEY_BOMB);
+      const results = stepUntil(sim, 15);
+      expect(p0.x).toBe(x);
+      expect(p0.y).toBe(y);
+      expect(p0.isAlive).toBe(true);
+      expect(results.flatMap(r => r.deaths)).toEqual([]);
+      expect(named(results, "show bomb")).toHaveLength(0);
+    });
   });
 });
