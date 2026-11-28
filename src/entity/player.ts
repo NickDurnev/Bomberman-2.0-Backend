@@ -24,6 +24,9 @@ import { updatePlayerStats } from "@/services/stats";
 import { KEY_BOMB } from "@/sim/step";
 import { Player as IPlayer, Spawn, SpawnOnGrid } from "@/types";
 
+// The movement bits of the input keys (up, down, left, right).
+const MOVE_KEYS = 15;
+
 class Player {
   id: string;
   skin: string;
@@ -51,6 +54,10 @@ class Player {
   private inputs: { seq: number; keys: number }[] = [];
   private lastKeys = 0;
   private holdLeft = 0;
+  // Hold steps not yet matched by a late input. Each one is a step the client
+  // did not predict, so a late input with the same movement keys is consumed
+  // without a step.
+  private holdDebt = 0;
 
   constructor({ id, skin, name, spawn, spawnOnGrid }: IPlayer) {
     this.id = id;
@@ -90,9 +97,26 @@ class Player {
     this.inputs = [];
     this.lastKeys = 0;
     this.holdLeft = 0;
+    this.holdDebt = 0;
   }
 
+  // The keys of this tick. An empty queue repeats the last movement keys for
+  // INPUT_HOLD_TICKS ticks. Late inputs with the held movement keys and no
+  // bomb pay back those hold steps: they are consumed without a step.
   nextKeys(): number {
+    const held = this.lastKeys & MOVE_KEYS;
+    while (this.holdDebt > 0 && this.inputs.length) {
+      const { seq, keys } = this.inputs[0];
+      if (keys & KEY_BOMB || (keys & MOVE_KEYS) !== held) {
+        this.holdDebt = 0;
+        break;
+      }
+      this.inputs.shift();
+      this.lastSeq = seq;
+      this.holdLeft = INPUT_HOLD_TICKS;
+      this.holdDebt--;
+    }
+
     const input = this.inputs.shift();
     if (input) {
       this.lastSeq = input.seq;
@@ -102,7 +126,8 @@ class Player {
     }
     if (this.holdLeft > 0) {
       this.holdLeft--;
-      return this.lastKeys & ~KEY_BOMB;
+      this.holdDebt = Math.min(this.holdDebt + 1, INPUT_HOLD_TICKS);
+      return held;
     }
     return 0;
   }

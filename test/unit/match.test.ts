@@ -106,6 +106,27 @@ describe("MatchSim", () => {
     expect(result.state.p).toHaveLength(2);
   });
 
+  it("after an input gap the distance equals the input steps sent", () => {
+    const { sim, p0 } = setup();
+    const x0 = p0.x;
+    p0.queueInput(1, KEY_RIGHT);
+    sim.step();
+    // Two ticks without input: the server holds RIGHT.
+    sim.step();
+    sim.step();
+    // The late inputs arrive with the release.
+    p0.queueInput(2, KEY_RIGHT);
+    p0.queueInput(3, KEY_RIGHT);
+    p0.queueInput(4, KEY_RIGHT);
+    p0.queueInput(5, 0);
+    for (let i = 0; i < 15; i++) {
+      sim.step();
+    }
+    // 4 RIGHT inputs sent: 4 steps of 5 px.
+    expect(p0.x).toBe(x0 + 5 * 4);
+    expect(p0.lastSeq).toBe(5);
+  });
+
   it("bomb bit places one bomb with exempt owner", () => {
     const { game, sim, p0 } = setup();
     press(p0, KEY_BOMB);

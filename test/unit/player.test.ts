@@ -100,6 +100,98 @@ describe("Player", () => {
     expect(player.nextKeys()).toBe(0);
   });
 
+  // The server held RIGHT for 2 ticks while the client's inputs were late.
+  function holdTwoTicks() {
+    const player = newPlayer();
+    player.queueInput(1, KEY_RIGHT);
+    expect(player.nextKeys()).toBe(KEY_RIGHT);
+    expect(player.nextKeys()).toBe(KEY_RIGHT);
+    expect(player.nextKeys()).toBe(KEY_RIGHT);
+    return player;
+  }
+
+  it("late inputs equal to the held keys pay back the hold steps", () => {
+    const player = holdTwoTicks();
+    player.queueInput(2, KEY_RIGHT);
+    player.queueInput(3, KEY_RIGHT);
+    player.queueInput(4, KEY_RIGHT);
+    // Seq 2 and 3 match the 2 hold steps: only seq 4 moves the player.
+    expect(player.nextKeys()).toBe(KEY_RIGHT);
+    expect(player.lastSeq).toBe(4);
+    player.queueInput(5, 0);
+    expect(player.nextKeys()).toBe(0);
+    expect(player.lastSeq).toBe(5);
+  });
+
+  it("a late input with other keys is not skipped and clears the debt", () => {
+    const player = holdTwoTicks();
+    player.queueInput(2, 0);
+    expect(player.nextKeys()).toBe(0);
+    expect(player.lastSeq).toBe(2);
+    player.queueInput(3, KEY_RIGHT);
+    player.queueInput(4, KEY_RIGHT);
+    expect(player.nextKeys()).toBe(KEY_RIGHT);
+    expect(player.lastSeq).toBe(3);
+    expect(player.nextKeys()).toBe(KEY_RIGHT);
+    expect(player.lastSeq).toBe(4);
+  });
+
+  it("a late input with the bomb bit is never skipped", () => {
+    const player = holdTwoTicks();
+    player.queueInput(2, KEY_RIGHT | KEY_BOMB);
+    player.queueInput(3, KEY_RIGHT);
+    expect(player.nextKeys()).toBe(KEY_RIGHT | KEY_BOMB);
+    expect(player.lastSeq).toBe(2);
+    // The bomb input cleared the debt: seq 3 moves the player.
+    expect(player.nextKeys()).toBe(KEY_RIGHT);
+    expect(player.lastSeq).toBe(3);
+  });
+
+  it("skipping every queued input holds again for this tick", () => {
+    const player = holdTwoTicks();
+    player.queueInput(2, KEY_RIGHT);
+    // Seq 2 pays one hold step; the queue is empty, so the player holds.
+    expect(player.nextKeys()).toBe(KEY_RIGHT);
+    expect(player.lastSeq).toBe(2);
+    player.queueInput(3, KEY_RIGHT);
+    player.queueInput(4, KEY_RIGHT);
+    player.queueInput(5, KEY_RIGHT);
+    // Debt is 2 again: seq 3 and 4 are skipped, seq 5 moves.
+    expect(player.nextKeys()).toBe(KEY_RIGHT);
+    expect(player.lastSeq).toBe(5);
+    expect(player.nextKeys()).toBe(KEY_RIGHT);
+    player.queueInput(6, 0);
+    expect(player.nextKeys()).toBe(0);
+  });
+
+  it("the debt never exceeds INPUT_HOLD_TICKS", () => {
+    const player = newPlayer();
+    player.queueInput(1, KEY_RIGHT);
+    player.nextKeys();
+    // INPUT_HOLD_TICKS hold steps, then 5 ticks without movement.
+    for (let i = 0; i < INPUT_HOLD_TICKS + 5; i++) {
+      player.nextKeys();
+    }
+    let seq = 1;
+    const queue = (count: number) => {
+      for (let i = 0; i < count; i++) {
+        player.queueInput(++seq, KEY_RIGHT);
+      }
+    };
+    // Debt 10: 6 inputs are skipped, then the player holds (debt 5).
+    queue(6);
+    expect(player.nextKeys()).toBe(KEY_RIGHT);
+    expect(player.lastSeq).toBe(7);
+    // 5 inputs pay the debt; the 6th moves.
+    queue(6);
+    expect(player.nextKeys()).toBe(KEY_RIGHT);
+    expect(player.lastSeq).toBe(13);
+    // No debt left: each input moves once.
+    queue(2);
+    expect(player.nextKeys()).toBe(KEY_RIGHT);
+    expect(player.lastSeq).toBe(14);
+  });
+
   it("spawn centre", () => {
     const player = new Player({
       id: "p1",
