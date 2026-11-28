@@ -9,6 +9,7 @@ import {
 } from "vitest";
 
 import { INITIAL_DELAY, POINTS_PER_WIN } from "@/constants";
+import { MatchSim } from "@/sim/match";
 import { KEY_BOMB, KEY_RIGHT } from "@/sim/step";
 import type { EndReason } from "@/types";
 import type { LaunchGame, TestPlayer } from "../helpers/players";
@@ -190,6 +191,38 @@ describe("match end", () => {
     },
     TEST_TIMEOUT_MS,
   );
+
+  it("a tick that throws logs the game id and ends that game once as a draw", async () => {
+    const { p1, gameId } = await startTwoPlayerGame(server.url);
+    await waitFor(p1.socket, "state");
+
+    const error = new Error("boom");
+    const original = MatchSim.prototype.step;
+    let failedSteps = 0;
+    vi.spyOn(MatchSim.prototype, "step").mockImplementation(function (
+      this: MatchSim,
+    ) {
+      if (this.game.id === gameId) {
+        failedSteps++;
+        throw error;
+      }
+      return original.call(this);
+    });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {
+      // Keep the expected error out of the test output.
+    });
+
+    const end = await waitFor<EndGame>(p1.socket, "end game");
+    expect(end.game_id).toBe(gameId);
+    expect(end.reason).toBe("draw");
+    await expectNoEvent(p1.socket, "end game", 500);
+
+    expect(failedSteps).toBe(1);
+    const tickLogs = logged.mock.calls.filter(
+      ([message]) => message === `tick failed: game ${gameId}`,
+    );
+    expect(tickLogs).toEqual([[`tick failed: game ${gameId}`, error]]);
+  });
 
   it("no state after end game", async () => {
     const { p1, p2, gameId } = await startTwoPlayerGame(server.url);

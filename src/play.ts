@@ -171,7 +171,8 @@ startTickLoop(() => {
       matchSims.delete(gameId);
       continue;
     }
-    // One failing game must not stop the loop for the others.
+    // One failing game must not stop the loop for the others. A game whose
+    // tick throws is not stepped again and ends once as a draw.
     try {
       const room = getIo().sockets.to(gameId);
       const result = sim.step();
@@ -181,8 +182,17 @@ startTickLoop(() => {
       applyDeaths(gameId, result.deaths, result.t);
       room.emit("state", result.state);
     } catch (error: unknown) {
-      if (error instanceof Error) {
-        console.error(error.message);
+      console.error(`tick failed: game ${gameId}`, error);
+      matchSims.delete(gameId);
+      const currentGame = runningGames.get(gameId);
+      if (currentGame) {
+        endGame({
+          game_id: gameId,
+          gameData: gameDataOf(currentGame),
+          delay: 0,
+          reason: "draw",
+          isProcessStats: false,
+        });
       }
     }
   }
