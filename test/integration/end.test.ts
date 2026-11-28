@@ -68,16 +68,16 @@ describe("match end", () => {
     sendInput(player, 1, KEY_BOMB);
   }
 
-  // A running game with three players, so one death does not end it.
-  async function startThreePlayerGame() {
+  // A running game with `count` players, so one death does not end it.
+  async function startGameOf(count: number) {
     const players: TestPlayer[] = [];
-    for (const prefix of ["p1", "p2", "p3"]) {
-      const name = uniqueName(prefix);
+    for (let i = 1; i <= count; i++) {
+      const name = uniqueName(`p${i}`);
       const identity = { name, email: `${name}@example.com` };
       await createUser(server.url, identity);
       players.push(await connectPlayer(server.url, identity));
     }
-    const [p1, p2, p3] = players;
+    const [p1] = players;
     const { game_id: gameId } = await emitAck<{ game_id: string }>(
       p1.socket,
       "create game",
@@ -107,7 +107,18 @@ describe("match end", () => {
       player.socket.emit("start game", gameId);
     }
     await Promise.all(launched);
-    return { p1, p2, p3, gameId };
+    return { players, gameId };
+  }
+
+  async function top3Of(player: TestPlayer, gameId: string) {
+    const game = await emitAck<{ players: { id: string; isTop3: boolean }[] }>(
+      player.socket,
+      "get current game",
+      gameId,
+    );
+    return Object.fromEntries(
+      game.players.map(entry => [entry.id, entry.isTop3]),
+    );
   }
 
   it(
@@ -197,7 +208,9 @@ describe("match end", () => {
   it(
     "input after death does nothing",
     async () => {
-      const { p1, p3 } = await startThreePlayerGame();
+      const {
+        players: [p1, , p3],
+      } = await startGameOf(3);
 
       const tombstone = waitFor<ShowTombstone>(
         p1.socket,
@@ -215,6 +228,69 @@ describe("match end", () => {
       sendInput(p3, 3, KEY_BOMB);
       await noBomb;
       expect(queued).not.toHaveBeenCalled();
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "one death that leaves 3 alive marks exactly the 3 survivors top-3",
+    async () => {
+      const { players, gameId } = await startGameOf(4);
+      const [p1, p2, p3, p4] = players;
+
+      const tombstone = waitFor<ShowTombstone>(
+        p1.socket,
+        "show tombstone",
+        FUSE_TIMEOUT_MS,
+      );
+      bombSelf(p4);
+      expect((await tombstone).player_id).toBe(p4.id);
+
+      expect(await top3Of(p1, gameId)).toEqual({
+        [p1.id]: true,
+        [p2.id]: true,
+        [p3.id]: true,
+        [p4.id]: false,
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "two deaths in one tick from 4 alive mark the 2 survivors and both dead top-3",
+    async () => {
+      const { players, gameId } = await startGameOf(4);
+      const [p1, p2, p3, p4] = players;
+      const game = await runningGame(gameId);
+      const third = game.players.find(entry => entry.id === p3.id);
+      const fourth = game.players.find(entry => entry.id === p4.id);
+      if (!third || !fourth) {
+        throw new Error("p3 or p4 is not in the game");
+      }
+      third.x = fourth.x;
+      third.y = fourth.y;
+
+      const tombstones: ShowTombstone[] = [];
+      p1.socket.on("show tombstone", (payload: ShowTombstone) => {
+        tombstones.push(payload);
+      });
+      const second = new Promise<void>(resolve => {
+        p1.socket.on("show tombstone", () => {
+          if (tombstones.length === 2) {
+            resolve();
+          }
+        });
+      });
+      bombSelf(p4);
+      await second;
+      expect(tombstones[0].t).toBe(tombstones[1].t);
+
+      expect(await top3Of(p1, gameId)).toEqual({
+        [p1.id]: true,
+        [p2.id]: true,
+        [p3.id]: true,
+        [p4.id]: true,
+      });
     },
     TEST_TIMEOUT_MS,
   );

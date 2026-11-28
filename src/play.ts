@@ -128,8 +128,17 @@ function applyDeaths(gameId: string, deaths: SimDeath[], t: number) {
   }
 
   const alivePlayers = currentGame.players.filter(player => player.isAlive);
-  if (alivePlayers.length === 3) {
+  // Top-3: the tick that takes the living count from above 3 to 3 or fewer
+  // marks the survivors. If fewer than 3 survive, the players who died in this
+  // tick tie for the remaining places.
+  const aliveBefore = alivePlayers.length + deaths.length;
+  if (aliveBefore > 3 && alivePlayers.length <= 3) {
     currentGame.markTop3();
+    if (alivePlayers.length < 3) {
+      for (const { playerId } of deaths) {
+        currentGame.players.find(player => player.id === playerId)?.top3();
+      }
+    }
   }
 
   const gameData = gameDataOf(currentGame);
