@@ -15,9 +15,13 @@ type BombConfig = {
   row: number;
   power: number;
   delay: number;
+  seq?: number;
+  placedTick?: number;
+  fuseTicks?: number;
+  ownerId?: string;
 };
 
-type BlastedCell = {
+export type BlastedCell = {
   row: number;
   col: number;
   type: string;
@@ -34,8 +38,24 @@ export class Bomb {
   col: number;
   row: number;
   blastedCells: BlastedCell[];
+  // Tick state, set by MatchSim: placement order, placement tick, fuse length
+  // in ticks and the id of the player who placed it.
+  seq: number;
+  placedTick: number;
+  fuseTicks: number;
+  ownerId: string;
 
-  constructor({ game, col, row, power, delay }: BombConfig) {
+  constructor({
+    game,
+    col,
+    row,
+    power,
+    delay,
+    seq = 0,
+    placedTick = 0,
+    fuseTicks = 0,
+    ownerId = "",
+  }: BombConfig) {
     this.id = uuidv4();
     this.game = game;
     this.power = power;
@@ -43,6 +63,10 @@ export class Bomb {
     this.col = col;
     this.row = row;
     this.blastedCells = [];
+    this.seq = seq;
+    this.placedTick = placedTick;
+    this.fuseTicks = fuseTicks;
+    this.ownerId = ownerId;
   }
 
   detonate(): BlastedCell[] {

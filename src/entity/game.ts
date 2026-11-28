@@ -198,18 +198,10 @@ export class Game {
     return mapMatrix;
   }
 
-  addBomb({
-    col,
-    row,
-    power,
-    delay,
-  }: {
-    col: number;
-    row: number;
-    power: number;
-    delay: number;
-  }): Bomb | false {
-    const bomb = new Bomb({ game: this, col, row, power, delay });
+  addBomb(
+    config: Omit<ConstructorParameters<typeof Bomb>[0], "game">,
+  ): Bomb | false {
+    const bomb = new Bomb({ ...config, game: this });
     if (this.bombs.has(bomb.id)) {
       return false;
     }
