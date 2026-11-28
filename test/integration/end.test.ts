@@ -8,7 +8,7 @@ import {
   vi,
 } from "vitest";
 
-import { INITIAL_DELAY, POINTS_PER_WIN } from "@/constants";
+import { INITIAL_DELAY, POINTS_PER_WIN, TILE_SIZE } from "@/constants";
 import { MatchSim } from "@/sim/match";
 import { KEY_BOMB, KEY_RIGHT } from "@/sim/step";
 import type { EndReason } from "@/types";
@@ -19,6 +19,7 @@ import {
   emitAck,
   expectNoEvent,
   runningGame,
+  type StateSnapshot,
   sendInput,
   startTwoPlayerGame,
   uniqueName,
@@ -156,6 +157,63 @@ describe("match end", () => {
       expect(end.t).toBeGreaterThanOrEqual(tombstone.t);
 
       await expectNoEvent(p1.socket, "end game", 1000);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "after player win the winner is frozen: no movement and no death",
+    async () => {
+      const { p1, p2, gameId } = await startTwoPlayerGame(server.url);
+      const game = await runningGame(gameId);
+
+      const won = waitFor<PlayerWin>(p1.socket, "player win", FUSE_TIMEOUT_MS);
+      bombSelf(p2);
+      const win = await won;
+      expect(win.winner.id).toBe(p1.id);
+
+      const winner = game.players.find(player => player.id === p1.id);
+      if (!winner) {
+        throw new Error("the winner is not in the game");
+      }
+      const idx = winner.idx;
+      const x = Math.round(winner.x);
+      const y = Math.round(winner.y);
+
+      const states: StateSnapshot[] = [];
+      p1.socket.on("state", (state: StateSnapshot) => {
+        states.push(state);
+      });
+      const tombstones: ShowTombstone[] = [];
+      p1.socket.on("show tombstone", (payload: ShowTombstone) => {
+        tombstones.push(payload);
+      });
+      const detonated = waitFor(p1.socket, "detonate bomb", 1000);
+
+      // Inputs that were queued before the win, and a bomb under the winner
+      // that is due now.
+      winner.queueInput(1000, KEY_RIGHT);
+      winner.queueInput(1001, KEY_RIGHT);
+      game.addBomb({
+        col: Math.floor(winner.x / TILE_SIZE),
+        row: Math.floor(winner.y / TILE_SIZE),
+        power: 1,
+        delay: INITIAL_DELAY,
+        seq: 1_000_000,
+        placedTick: 0,
+        fuseTicks: 1,
+        ownerId: p2.id,
+      });
+      await detonated;
+      await new Promise(resolve => setTimeout(resolve, 500));
+
+      expect(winner.isAlive).toBe(true);
+      expect(tombstones).toEqual([]);
+      expect(states.length).toBeGreaterThan(0);
+      for (const state of states) {
+        const entry = state.p.find(([index]) => index === idx);
+        expect(entry?.slice(1, 3)).toEqual([x, y]);
+      }
     },
     TEST_TIMEOUT_MS,
   );

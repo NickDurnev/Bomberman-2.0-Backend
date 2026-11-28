@@ -104,6 +104,7 @@ export class MatchSim {
   private currentTick = 0;
   private bombSeq = 0;
   private fireCells: FireCell[] = [];
+  private frozen = false;
   private readonly world: SimWorld;
 
   constructor(game: Game, random: () => number = Math.random) {
@@ -128,6 +129,12 @@ export class MatchSim {
     return this.fireCells;
   }
 
+  // The match has an outcome. From the next step on, players do not move,
+  // place bombs, die, pick up spoils or take portals. Bombs and fire go on.
+  freezePlayers(): void {
+    this.frozen = true;
+  }
+
   step(): TickResult {
     const t = ++this.currentTick;
     const events: SimEvent[] = [];
@@ -136,7 +143,7 @@ export class MatchSim {
       if (!player.isAlive) {
         continue;
       }
-      if (t < player.transitUntil) {
+      if (this.frozen || t < player.transitUntil) {
         player.discardInputs();
         continue;
       }
@@ -154,6 +161,10 @@ export class MatchSim {
     this.fireCells = this.fireCells.filter(
       fire => t < fire.startTick + FIRE_TICKS,
     );
+
+    if (this.frozen) {
+      return { t, events, deaths: [], state: this.snapshot(t) };
+    }
 
     const deaths = this.decideDeaths(t);
     for (const player of this.game.players) {

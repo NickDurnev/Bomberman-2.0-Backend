@@ -33,9 +33,8 @@ const runningGames: Map<string, Game> = new Map();
 // game reuses it, so the stats show the same no-kill phrases as the win modal.
 const winGameInfos: Map<string, ReturnType<Play["addKillPhrases"]>> = new Map();
 
-// Games with an end already scheduled. A game ends once: a later end (the
-// winner dies or a player leaves during the win delay, the time limit) is
-// skipped.
+// Games with an end already scheduled. A game ends once: a later end (a
+// player leaves during the win delay, the time limit) is skipped.
 const endingGames: Set<string> = new Set();
 
 // One simulation per running game, stepped by the tick loop below.
@@ -74,6 +73,8 @@ async function endGame({
     return;
   }
   endingGames.add(game_id);
+  // The outcome is final: from the next tick no player moves or dies.
+  matchSims.get(game_id)?.freezePlayers();
 
   if (isProcessStats) {
     // A stats failure must not block the end: the game is already in

@@ -445,4 +445,63 @@ describe("MatchSim", () => {
       expect(sim.step().deaths[0].killerId).toBe("pLow");
     });
   });
+
+  describe("frozen players after the match ends", () => {
+    it("queued and held input does not move the player, and seq advances", () => {
+      const { sim, p0 } = setup();
+      p0.queueInput(1, KEY_RIGHT);
+      sim.step();
+      const x = p0.x;
+      p0.queueInput(2, KEY_RIGHT);
+      p0.queueInput(3, KEY_RIGHT | KEY_BOMB);
+      sim.freezePlayers();
+      const results = stepUntil(sim, sim.tick + 10);
+      expect(p0.x).toBe(x);
+      expect(p0.lastSeq).toBe(3);
+      expect(results[0].state.p[0][3]).toBe(3);
+      expect(named(results, "show bomb")).toHaveLength(0);
+    });
+
+    it("a player in fire does not die and picks up nothing", () => {
+      const { game, sim, p0 } = setup();
+      const spoil = new Spoil(ROW, 3, false);
+      game.addSpoil(spoil);
+      (sim.fire as FireCell[]).push({
+        col: 3,
+        row: ROW,
+        ownerId: "p1",
+        startTick: 1,
+        bombSeq: 1,
+      });
+      sim.freezePlayers();
+      const result = sim.step();
+      expect(result.deaths).toEqual([]);
+      expect(p0.isAlive).toBe(true);
+      expect(named(result, "spoil was picked")).toHaveLength(0);
+      expect(game.findSpoil(spoil.id)).toBeDefined();
+    });
+
+    it("a bomb still detonates and its fire burns", () => {
+      const { sim, p0 } = setup();
+      press(p0, KEY_BOMB);
+      sim.step();
+      sim.freezePlayers();
+      const results = stepUntil(sim, 61);
+      expect(named(results, "detonate bomb")).toHaveLength(1);
+      expect(sim.fire.length).toBeGreaterThan(0);
+      expect(results[results.length - 1].deaths).toEqual([]);
+      expect(p0.isAlive).toBe(true);
+    });
+
+    it("a frozen player does not take a portal", () => {
+      const { game, sim, p0 } = setup();
+      game.addPortal(new Portal(ROW, 3));
+      game.addPortal(new Portal(ROW, 8));
+      sim.freezePlayers();
+      const x = p0.x;
+      const result = sim.step();
+      expect(named(result, "teleport player")).toHaveLength(0);
+      expect(p0.x).toBe(x);
+    });
+  });
 });
