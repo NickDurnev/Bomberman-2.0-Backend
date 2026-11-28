@@ -48,6 +48,14 @@ export function createServer(): {
 
   app.use("/api/v1", router);
 
+  // A client of another protocol version cannot play against this server.
+  io.use((socket, next) => {
+    if (socket.handshake.auth?.protocol !== PROTOCOL_VERSION) {
+      return next(new Error("protocol"));
+    }
+    next();
+  });
+
   io.sockets.on("connection", (client: CustomSocket) => {
     // Identity is provided in the handshake, so it is known synchronously here
     // — before any lobby/gameplay event handler can run. This removes the race
