@@ -141,6 +141,11 @@ function applyDeaths(gameId: string, deaths: SimDeath[], t: number) {
     }
   }
 
+  // A match that is already ending keeps its outcome: no second win or draw.
+  if (endingGames.has(gameId)) {
+    return;
+  }
+
   const gameData = gameDataOf(currentGame);
   const prevGameInfo = addKillPhrases(currentGame);
 
