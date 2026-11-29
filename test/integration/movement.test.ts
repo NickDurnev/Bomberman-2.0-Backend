@@ -1,9 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { startTwoPlayerGame, waitFor } from "../helpers/players";
+import { KEY_RIGHT } from "@/sim/step";
+import {
+  expectNoEvent,
+  sendInput,
+  startTwoPlayerGame,
+  waitForState,
+} from "../helpers/players";
 import { startTestServer, TestServer } from "../helpers/server";
-
-type MovePlayer = { player_id: string; x: number; y: number };
 
 describe("movement", () => {
   let server: TestServer;
@@ -16,32 +20,37 @@ describe("movement", () => {
     await server?.stop();
   });
 
-  it("update player position reaches the other player as move player", async () => {
+  it("input moves the player in state", async () => {
+    // The cell right of every small_map spawn is empty.
+    const { p1, p2, launch } = await startTwoPlayerGame(server.url);
+    const me = launch.players.find(player => player.id === p1.id);
+    if (!me) {
+      throw new Error("p1 is not in launch game");
+    }
+
+    const moved = waitForState(p2.socket, state =>
+      state.p.some(([idx, x, , seq]) => idx === me.idx && x > me.x && seq >= 6),
+    );
+    for (let seq = 1; seq <= 6; seq++) {
+      sendInput(p1, seq, KEY_RIGHT);
+    }
+
+    const state = await moved;
+    const entry = state.p.find(([idx]) => idx === me.idx);
+    expect(entry?.[1]).toBeGreaterThan(me.x);
+    expect(entry?.[3]).toBeGreaterThanOrEqual(6);
+  });
+
+  it("update player position has no effect", async () => {
     const { p1, p2, gameId } = await startTwoPlayerGame(server.url);
 
-    const moved = waitFor<MovePlayer>(p2.socket, "move player");
+    const none = expectNoEvent(p2.socket, "move player");
     p1.socket.emit("update player position", {
       playerId: p1.id,
       gameId,
       x: 123,
       y: 456,
     });
-
-    expect(await moved).toEqual({ player_id: p1.id, x: 123, y: 456 });
-  });
-
-  it("the sender also gets its own move player", async () => {
-    // docs/socket-contract.md: the sender receives it too and ignores it.
-    const { p1, gameId } = await startTwoPlayerGame(server.url);
-
-    const own = waitFor<MovePlayer>(p1.socket, "move player");
-    p1.socket.emit("update player position", {
-      playerId: p1.id,
-      gameId,
-      x: 10,
-      y: 20,
-    });
-
-    expect(await own).toEqual({ player_id: p1.id, x: 10, y: 20 });
+    await none;
   });
 });

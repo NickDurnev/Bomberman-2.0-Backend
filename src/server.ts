@@ -3,7 +3,7 @@ import express, { Express } from "express";
 import http from "http";
 import path from "path";
 import { Server } from "socket.io";
-import { Game } from "@/entity/game";
+import { PROTOCOL_VERSION } from "@/constants";
 import { setIo } from "@/io";
 import Lobby from "@/lobby";
 import Play from "@/play";
@@ -47,6 +47,14 @@ export function createServer(): {
   });
 
   app.use("/api/v1", router);
+
+  // A client of another protocol version cannot play against this server.
+  io.use((socket, next) => {
+    if (socket.handshake.auth?.protocol !== PROTOCOL_VERSION) {
+      return next(new Error("protocol"));
+    }
+    next();
+  });
 
   io.sockets.on("connection", (client: CustomSocket) => {
     // Identity is provided in the handshake, so it is known synchronously here
@@ -106,9 +114,10 @@ export function createServer(): {
     // Play event handlers using the `Play` instance
     client.on(
       "get current game",
-      (game_id: string, callback: (game: Game | undefined) => void) => {
+      (game_id: string, callback: (game: unknown) => void) => {
         const game = playerPlayInstance.onGetCurrentGame(game_id);
-        callback(game); // Send the game data back to the client
+        // Send the game data back to the client, with this server's protocol.
+        callback(game && { ...game, protocol: PROTOCOL_VERSION });
       },
     );
     client.on("start timer", (game_id: string) =>
@@ -117,30 +126,14 @@ export function createServer(): {
     client.on("start game", (game_id: string) =>
       playerPlayInstance.onStartGame(game_id),
     );
-    client.on("update player position", data =>
-      playerPlayInstance.updatePlayerPosition(data),
-    );
-    client.on("create bomb", bombDetails =>
-      playerPlayInstance.createBomb(bombDetails),
-    );
-    client.on("detonate bomb by blast", bombDetails =>
-      playerPlayInstance.onBlastVsBomb(bombDetails),
-    );
-    client.on("pick up spoil", spoilDetails =>
-      playerPlayInstance.onPickUpSpoil(spoilDetails),
-    );
-    client.on("use portal", portalDetails =>
-      playerPlayInstance.onUsePortal(portalDetails),
-    );
-    client.on("player died", data =>
-      playerPlayInstance.onPlayerDied(data, client.customId || ""),
-    );
+    client.on("input", data => playerPlayInstance.onInput(data, client));
     client.on("leave game", () =>
       playerPlayInstance.onLeaveGame(client.customId || ""),
     );
 
-    client.on("player disconnect", data =>
-      playerPlayInstance.onDisconnectFromGame(data.player_id),
+    // Identity comes from the socket: the payload player_id is ignored.
+    client.on("player disconnect", () =>
+      playerPlayInstance.onDisconnectFromGame(client.customId || ""),
     );
 
     client.on("joinRoom", data => {

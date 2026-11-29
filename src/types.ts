@@ -1,37 +1,9 @@
 import { Socket } from "socket.io";
 import Play from "@/play";
 
-type PlayerId = string;
-type GameId = string;
-
-type GameAndPlayer = {
-  gameId: GameId;
-  playerId: PlayerId;
-};
-
 export type EndReason = "win" | "draw" | "timeout" | "disconnect";
 
 export type Coordinates = { x: number; y: number };
-
-export interface UserDetails extends GameAndPlayer {
-  col: number;
-  row: number;
-  killerId?: string;
-}
-
-export interface PortalDetails extends GameAndPlayer {
-  portal_id: string;
-}
-
-export interface SpoilDetails extends GameAndPlayer {
-  spoil_id: string;
-}
-
-export interface BombDetails extends GameAndPlayer {
-  bomb_id: string;
-}
-
-export type PlayerPositionData = GameAndPlayer & Coordinates;
 
 export type Spawn = {
   x: number;
