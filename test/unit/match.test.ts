@@ -320,6 +320,15 @@ describe("MatchSim", () => {
       expect(result.state.p).toHaveLength(0);
     });
 
+    it("a player who stays in fire dies once", () => {
+      const { sim, p0 } = setup();
+      addFire(sim, "p1", 1);
+      overlap(p0, 20);
+      const results = [sim.step(), sim.step(), sim.step()];
+      expect(results.map(r => r.deaths.length)).toEqual([1, 0, 0]);
+      expect(p0.isAlive).toBe(false);
+    });
+
     it("dead players send no input effect", () => {
       const { sim, p0 } = setup();
       p0.dead();
