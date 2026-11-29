@@ -120,9 +120,14 @@ function applyDeaths(gameId: string, deaths: SimDeath[], t: number) {
   for (const { playerId, killerId, col, row } of deaths) {
     const tombId = uuidv4();
     currentGame.addTombStone({ tombId, row, col });
-    getIo()
-      .sockets.to(gameId)
-      .emit("show tombstone", { player_id: playerId, tombId, col, row, t });
+    getIo().sockets.to(gameId).emit("show tombstone", {
+      player_id: playerId,
+      killerId,
+      tombId,
+      col,
+      row,
+      t,
+    });
 
     currentGame.players.find(player => player.id === playerId)?.dead();
     currentGame.players.find(player => player.id === killerId)?.kill(playerId);

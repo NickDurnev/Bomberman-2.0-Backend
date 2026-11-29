@@ -29,6 +29,7 @@ import { startTestServer, TestServer } from "../helpers/server";
 
 type ShowTombstone = {
   player_id: string;
+  killerId: string;
   tombId: string;
   col: number;
   row: number;
@@ -142,6 +143,8 @@ describe("match end", () => {
 
       const [tombstone, other] = await tombstones;
       expect(tombstone.player_id).toBe(p2.id);
+      // Own fire: the killer is the dead player.
+      expect(tombstone.killerId).toBe(p2.id);
       expect(tombstone.tombId).toEqual(expect.any(String));
       expect(tombstone.t).toEqual(expect.any(Number));
       expect(other).toEqual(tombstone);
